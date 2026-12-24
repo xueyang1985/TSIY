@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  actions: write      # 用于自动重新启用被停用的定时任务
 
 concurrency:
   group: tsiy-sync
@@ -25,6 +26,38 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pwsh -NoProfile -File ./sync/sync_tsiy.ps1
+
+      - name: 保活心跳（距上次超过 20 天才写一次，避免无意义提交）
+        run: |
+          mkdir -p 保活
+          f='保活/心跳.txt'
+          need=1
+          if [ -f "$f" ]; then
+            last=$(grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' "$f" | head -1)
+            if [ -n "$last" ]; then
+              days=$(( ( $(date -u +%s) - $(date -u -d "$last 00:00:00" +%s) ) / 86400 ))
+              if [ "$days" -lt 20 ]; then need=0; fi
+            fi
+          fi
+          if [ "$need" = "1" ]; then
+            printf '保活心跳（UTC）：%s\n用途：让本仓库保持有提交活动，避免 60 天无提交后 GitHub 自动停用定时任务。\n' "$(date -u '+%Y-%m-%d %H:%M:%S')" > "$f"
+            echo "已刷新保活心跳：$(cat "$f" | head -1)"
+          else
+            echo "心跳未到期（$last），跳过"
+          fi
+
+      - name: 定时任务被停用时自动重新启用
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.state != "active") | "\(.id) \(.path) \(.state)"' | while read -r id path state; do
+              [ -z "$id" ] && continue
+              echo "发现非活跃任务：$path（$state），尝试重新启用"
+              gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${id}/enable" >/dev/null && echo "已启用 $path"
+            done
 
       - name: 提交变更
         run: |
