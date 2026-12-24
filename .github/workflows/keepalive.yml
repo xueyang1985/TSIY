@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 重新启用被停用的定时任务
         continue-on-error: true
@@ -45,4 +47,9 @@ jobs:
           git config user.email 'xueyang1985@users.noreply.github.com'
           git add 保活/心跳.txt
           git commit -m "keepalive: 保活 $(date -u '+%Y-%m-%d %H:%M UTC')"
-          git push
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main || true
+            if git push; then echo "推送成功（第 $i 次）"; exit 0; fi
+            sleep 3
+          done
+          echo "三次推送均失败"; exit 1
