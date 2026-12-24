@@ -107,15 +107,22 @@ if (Test-Path $StateFile) {
 
 # ================= 2. Release / 附件 =================
 $relId = $null
-try { $relId = & $gh api "repos/$Repo/releases/tags/$ReleaseTag" --jq '.id' 2>$null } catch { $relId = $null }
+try {
+    $r = & $gh api "repos/$Repo/releases/tags/$ReleaseTag" --jq '.id' 2>$null
+    if ("$r" -match '^\d+$') { $relId = "$r".Trim() }
+} catch { $relId = $null }
 if (-not $relId) {
     Write-Host "[Release] 不存在，创建 tag=$ReleaseTag"
     $body = '{"tag_name":"' + $ReleaseTag + '","name":"本地库【ff】·在线更新","body":"由 GitHub Actions 自动同步上游 IY-CPU/test 的 本地库【ff】.zip。附件名与 tag 固定不变，上游换包时自动覆盖，下载地址始终是 …/releases/download/ff-latest/本地库【ff】.zip","target_commitish":"main"}'
     $tmpBody = Join-Path ([IO.Path]::GetTempPath()) 'rel.json'
     [IO.File]::WriteAllText($tmpBody, $body, $Utf8NoBom)
-    $relId = & $gh api --method POST "repos/$Repo/releases" --input $tmpBody --jq '.id' 2>&1
+    $created = & $gh api --method POST "repos/$Repo/releases" --input $tmpBody --jq '.id' 2>&1
     Remove-Item $tmpBody -Force -ErrorAction SilentlyContinue
-    if (-not $relId -or "$relId" -notmatch '^\d+$') { throw "创建 Release 失败：$relId" }
+    if ("$created" -match '(\d+)') {
+        $relId = $Matches[1]
+    } else {
+        throw "创建 Release 失败：$created"
+    }
 }
 
 $relId = "$relId".Trim()
