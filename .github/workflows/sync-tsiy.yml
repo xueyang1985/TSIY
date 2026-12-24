@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 刷新本地库【ff】版本标签 + 同步天神小屋并修链
         shell: pwsh
@@ -59,14 +61,19 @@ jobs:
               gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${id}/enable" >/dev/null && echo "已启用 $path"
             done
 
-      - name: 提交变更
+      - name: 提交变更（带 rebase 重试，避免与保活任务抢推）
         run: |
           git config user.name 'xueyang1985'
           git config user.email 'xueyang1985@users.noreply.github.com'
           git add -A
           if git diff --cached --quiet; then
             echo "本次无变化，跳过提交"
-          else
-            git commit -m "auto: 刷新本地库【ff】版本/线路 · $(date -u '+%Y-%m-%d %H:%M UTC')"
-            git push
+            exit 0
           fi
+          git commit -m "auto: 刷新本地库【ff】版本/线路 · $(date -u '+%Y-%m-%d %H:%M UTC')"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main || true
+            if git push; then echo "推送成功（第 $i 次）"; exit 0; fi
+            sleep 3
+          done
+          echo "三次推送均失败"; exit 1
