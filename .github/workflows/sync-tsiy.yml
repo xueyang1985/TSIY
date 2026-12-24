@@ -1,0 +1,121 @@
+name: 本地包在线更新
+
+on:
+  schedule:
+    # 每 3 天一次（UTC 02:17 = 北京 10:17；月初因 */3 可能有 1~2 天偏差）
+    - cron: '17 2 */3 * *'
+  workflow_dispatch:
+    inputs:
+      force_squash:
+        description: '强制压缩历史（把可达历史压成 1 个快照）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write      # 用于自动重新启用被停用的定时任务
+
+concurrency:
+  group: tsiy-sync           # 与「保活」共用同一组：两个工作流不会同时推送，避免抢推
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 同步本地包 + 自动发现源 + 重写接口
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pwsh -NoProfile -File ./sync/sync_tsiy.ps1
+
+      - name: 保活心跳（距上次超过 20 天才写一次，避免无意义提交）
+        run: |
+          mkdir -p 保活
+          f='保活/心跳.txt'
+          need=1
+          if [ -f "$f" ]; then
+            last=$(grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' "$f" | head -1)
+            if [ -n "$last" ]; then
+              days=$(( ( $(date -u +%s) - $(date -u -d "$last 00:00:00" +%s) ) / 86400 ))
+              if [ "$days" -lt 20 ]; then need=0; fi
+            fi
+          fi
+          if [ "$need" = "1" ]; then
+            printf '保活心跳（UTC）：%s\n用途：让本仓库保持有提交活动，避免 60 天无提交后 GitHub 自动停用定时任务。\n' "$(date -u '+%Y-%m-%d %H:%M:%S')" > "$f"
+            echo "已刷新保活心跳：$(cat "$f" | head -1)"
+          else
+            echo "心跳未到期（$last），跳过"
+          fi
+
+      - name: 定时任务被停用时自动重新启用
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.state != "active") | "\(.id) \(.path) \(.state)"' | while read -r id path state; do
+              [ -z "$id" ] && continue
+              echo "发现非活跃任务：$path（$state），尝试重新启用"
+              gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${id}/enable" >/dev/null && echo "已启用 $path"
+            done
+
+      - name: 提交变更
+        id: commit
+        run: |
+          git config user.name 'xueyang1985'
+          git config user.email 'xueyang1985@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo "本次无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "auto: 刷新本地包快照/接口 · $(date -u '+%Y-%m-%d %H:%M UTC')"
+          ok=0
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main || true
+            if git push; then ok=1; echo "推送成功（第 $i 次）"; break; fi
+            sleep 3
+          done
+          if [ "$ok" != "1" ]; then echo "三次推送均失败"; exit 1; fi
+          echo "committed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 压缩历史（把可达历史压成 1 个快照提交，控制仓库体积）
+        if: steps.commit.outputs.committed == 'true' || inputs.force_squash
+        run: |
+          git config user.name 'xueyang1985'
+          git config user.email 'xueyang1985@users.noreply.github.com'
+          n=$(git rev-list --count HEAD)
+          echo "压缩前可达提交数：$n"
+          if [ "$n" -le 1 ]; then echo "已是单快照，无需压缩"; exit 0; fi
+          git checkout -q --orphan __snapshot
+          git add -A
+          git commit -q -m "snapshot: 在线本地包快照 $(date -u '+%Y-%m-%d %H:%M UTC')（历史自动压缩，仅保留最新内容）"
+          git branch -D main || true
+          git branch -m main
+          ok=0
+          for i in 1 2 3; do
+            if git push -f origin main; then ok=1; echo "已压缩并强推（第 $i 次）"; break; fi
+            sleep 3
+          done
+          if [ "$ok" != "1" ]; then echo "强推失败"; exit 1; fi
+          echo "压缩后可达提交数：$(git rev-list --count HEAD)"
+
+      - name: 记录仓库体积（接近上限时告警）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          kb=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.size')
+          mb=$((kb/1024))
+          echo "仓库体积（GitHub 统计，含尚未被 gc 回收的不可达对象）：${mb} MB"
+          if [ "$mb" -ge 800 ]; then
+            echo "::warning::仓库体积 ${mb} MB，已接近 1GB 建议上限；可达历史已是单快照，继续增长说明 GitHub 尚未回收旧对象"
+          fi
