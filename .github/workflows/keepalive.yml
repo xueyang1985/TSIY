@@ -1,0 +1,55 @@
+name: 保活
+
+# 双重保险：即使主同步任务被人为停用，本任务也会在每月 1 日、16 日
+# 1) 写一次心跳文件并提交（保证仓库 60 天内必有提交，定时任务不会被系统停用）
+# 2) 把被停用的任务重新启用
+
+on:
+  schedule:
+    - cron: '23 3 1,16 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: tsiy-sync            # 与主任务同组：避免同时推送互相抢
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 重新启用被停用的定时任务
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.state != "active") | "\(.id) \(.path) \(.state)"' | while read -r id path state; do
+              [ -z "$id" ] && continue
+              echo "发现非活跃任务：$path（$state），尝试重新启用"
+              gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${id}/enable" >/dev/null && echo "已启用 $path"
+            done
+
+      - name: 写 heartbeat 并提交
+        run: |
+          mkdir -p 保活
+          printf '保活心跳（UTC）：%s\n触发方式：%s\n用途：让本仓库保持有提交活动，避免 60 天无提交后 GitHub 自动停用定时任务。\n' \
+            "$(date -u '+%Y-%m-%d %H:%M:%S')" "${GITHUB_EVENT_NAME}" > 保活/心跳.txt
+          git config user.name 'xueyang1985'
+          git config user.email 'xueyang1985@users.noreply.github.com'
+          git add 保活/心跳.txt
+          git commit -m "keepalive: 保活 $(date -u '+%Y-%m-%d %H:%M UTC')"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main || true
+            if git push; then echo "推送成功（第 $i 次）"; exit 0; fi
+            sleep 3
+          done
+          echo "三次推送均失败"; exit 1
